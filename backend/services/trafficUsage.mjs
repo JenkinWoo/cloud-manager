@@ -132,9 +132,12 @@ export async function syncTrafficUsage(account, provider, options = {}) {
     metricsError = '当前云厂商暂不支持月度流量指标'
   }
 
-  const existingRecords = trafficUsageDb.data.records.filter(
-    (record) => record.accountId === account.id && record.monthKey === monthKey
-  )
+  // Azure listInstances only returns the selected subscription. Keep other
+  // subscriptions out of both this report and the deleted-instance update.
+  const azureScope = account.computeProvider === 'azure' && (options.subscriptionId || provider.subscriptionId)
+  const inScope = record => record.accountId === account.id && record.monthKey === monthKey &&
+    (!azureScope || record.instanceId?.toLowerCase().startsWith(`/subscriptions/${azureScope.toLowerCase()}/`))
+  const existingRecords = trafficUsageDb.data.records.filter(inScope)
   const existingByInstanceId = new Map(existingRecords.map((record) => [record.instanceId, record]))
 
   const updatedCurrentRecords = currentInstances
@@ -156,9 +159,7 @@ export async function syncTrafficUsage(account, provider, options = {}) {
     .map((record) => normalizeDeletedRecord(record, endTime, nowIso))
 
   const nextMonthRecords = [...updatedCurrentRecords, ...deletedRecords].sort(sortUsageRecords)
-  const otherRecords = trafficUsageDb.data.records.filter(
-    (record) => !(record.accountId === account.id && record.monthKey === monthKey)
-  )
+  const otherRecords = trafficUsageDb.data.records.filter(record => !inScope(record))
 
   trafficUsageDb.data.records = [...otherRecords, ...nextMonthRecords]
   await trafficUsageDb.write()

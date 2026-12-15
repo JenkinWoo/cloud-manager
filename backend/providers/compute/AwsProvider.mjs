@@ -23,6 +23,20 @@ import { validateAwsInstancePassword } from '../../utils/instancePassword.mjs'
 
 let awsSdkPromise = null
 
+function isAssociated(address) {
+  return Boolean(address.AssociationId || address.NetworkInterfaceId || address.InstanceId || address.PrivateIpAddress)
+}
+
+function interfaceIps(nic) {
+  const entries = nic.PrivateIpAddresses || []
+  const unique = values => [...new Set(values.filter(Boolean))]
+  return {
+    publicIps: unique([nic.Association?.PublicIp, ...entries.map(item => item.Association?.PublicIp)]),
+    privateIps: unique([nic.PrivateIpAddress, ...entries.map(item => item.PrivateIpAddress)]),
+    ipv6Addresses: unique((nic.Ipv6Addresses || []).map(item => item.Ipv6Address))
+  }
+}
+
 async function loadAwsSdk() {
   if (!awsSdkPromise) {
     awsSdkPromise = import('aws-sdk').then((mod) => mod.default || mod)
@@ -32,7 +46,7 @@ async function loadAwsSdk() {
 
 export default class AwsProvider extends BaseComputeProvider {
   static providerName = 'aws'
-  static capabilities = ['elastic_ip', 'switch_ip', 'switch_ipv6', 'security_groups', 'allow_all_inbound_traffic', 'rename_instance']
+  static capabilities = ['elastic_ip', 'switch_ip', 'switch_ipv6', 'security_groups', 'allow_all_inbound_traffic', 'rename_instance', 'list_instance_vnics']
 
   constructor(account) {
     super(account)
@@ -112,10 +126,23 @@ export default class AwsProvider extends BaseComputeProvider {
     }
   }
 
-  async getInstance(instanceId) {
+  async _describeInstance(instanceId) {
     const data = await this.client.send(new DescribeInstancesCommand({ InstanceIds: [instanceId] }))
     const ins = data.Reservations?.[0]?.Instances?.[0]
-    if (!ins) throw new Error('实例不存在: ' + instanceId)
+    if (!ins || ins.InstanceId !== instanceId) throw new Error('实例不存在: ' + instanceId)
+    return ins
+  }
+
+  async listInstanceVnics(instanceId) {
+    const ins = await this._describeInstance(instanceId)
+    return (ins.NetworkInterfaces || []).map(nic => ({
+      instanceId, vnicId: nic.NetworkInterfaceId, subnetId: nic.SubnetId,
+      isPrimary: nic.Attachment?.DeviceIndex === 0, ...interfaceIps(nic)
+    }))
+  }
+
+  async getInstance(instanceId) {
+    const ins = await this._describeInstance(instanceId)
     const [instance] = await this._attachNetworkUsage([AwsProvider.normalizeInstance(ins, this.region)])
     return instance
   }
@@ -197,10 +224,12 @@ export default class AwsProvider extends BaseComputeProvider {
     return interfaces.find((item) => item.Attachment?.DeviceIndex === 0) || interfaces[0] || null
   }
 
-  async _switchIpv4(instanceId, instance = null) {
+  async _switchIpv4(instanceId, instance) {
+    const nic = this._getPrimaryNetworkInterface(instance)
     // Find the current elastic IP associated to the instance
     const addrs = await this.client.send(new DescribeAddressesCommand({}))
-    const oldAddr = addrs.Addresses.find(a => a.InstanceId === instanceId)
+    const oldAddr = addrs.Addresses.find(a => a.NetworkInterfaceId === nic.NetworkInterfaceId &&
+      a.PrivateIpAddress === nic.PrivateIpAddress && a.PublicIp === instance.PublicIpAddress)
     const oldIpv4 = oldAddr?.PublicIp || instance?.PublicIpAddress || null
 
     // Allocate new
@@ -209,7 +238,7 @@ export default class AwsProvider extends BaseComputeProvider {
     const newPublicIp = alloc.PublicIp
 
     // Associate
-    await this.client.send(new AssociateAddressCommand({ InstanceId: instanceId, AllocationId: newAllocationId }))
+    await this.client.send(new AssociateAddressCommand({ NetworkInterfaceId: nic.NetworkInterfaceId, AllocationId: newAllocationId }))
 
     // Release old
     if (oldAddr?.AllocationId) {
@@ -254,9 +283,14 @@ export default class AwsProvider extends BaseComputeProvider {
 
   async switchPublicIp(instanceId, options = {}) {
     const { switchIpv4, switchIpv6 } = this._resolveSwitchIpTypes(options)
-    const instance = await this.getInstance(instanceId)
-    const rawInstance = instance.raw
-    const result = { switchedTypes: [] }
+    const rawInstance = await this._describeInstance(instanceId)
+    const nic = this._getPrimaryNetworkInterface(rawInstance)
+    if (!nic?.NetworkInterfaceId || nic.Attachment?.DeviceIndex !== 0 ||
+        (options.vnicId && nic.NetworkInterfaceId !== options.vnicId) ||
+        (options.expectedPublicIpv4 && rawInstance.PublicIpAddress !== options.expectedPublicIpv4)) {
+      throw new Error('AWS 切换 IP 仅支持匹配的实例主网卡和主公网 IPv4')
+    }
+    const result = { switchedTypes: [], vnicId: nic.NetworkInterfaceId }
 
     if (switchIpv4) {
       Object.assign(result, await this._switchIpv4(instanceId, rawInstance))
@@ -281,13 +315,13 @@ export default class AwsProvider extends BaseComputeProvider {
       allocationId: a.AllocationId,
       publicIp: a.PublicIp,
       instanceId: a.InstanceId || null,
-      associated: !!a.InstanceId
+      associated: isAssociated(a)
     }))
   }
 
   async releaseUnusedElasticIps() {
     const data = await this.client.send(new DescribeAddressesCommand({}))
-    const unassociated = data.Addresses.filter(a => !a.InstanceId)
+    const unassociated = data.Addresses.filter(a => a.AllocationId && !isAssociated(a))
     const results = []
     for (const ip of unassociated) {
       try {
@@ -471,15 +505,10 @@ export default class AwsProvider extends BaseComputeProvider {
     if (raw.PrivateIpAddress) privateIps.add(raw.PrivateIpAddress)
 
     for (const item of raw.NetworkInterfaces || []) {
-      if (item.Association?.PublicIp) publicIps.add(item.Association.PublicIp)
-      if (item.PrivateIpAddress) privateIps.add(item.PrivateIpAddress)
-      for (const privateIp of item.PrivateIpAddresses || []) {
-        if (privateIp.PrivateIpAddress) privateIps.add(privateIp.PrivateIpAddress)
-        if (privateIp.Association?.PublicIp) publicIps.add(privateIp.Association.PublicIp)
-      }
-      for (const ipv6 of item.Ipv6Addresses || []) {
-        if (ipv6.Ipv6Address) ipv6Addresses.add(ipv6.Ipv6Address)
-      }
+      const ips = interfaceIps(item)
+      ips.publicIps.forEach(ip => publicIps.add(ip))
+      ips.privateIps.forEach(ip => privateIps.add(ip))
+      ips.ipv6Addresses.forEach(ip => ipv6Addresses.add(ip))
     }
 
     return {

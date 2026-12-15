@@ -133,6 +133,7 @@ export default class AzureProvider extends BaseComputeProvider {
     return [
       'allow_all_inbound_traffic',
       'rename_instance',
+      'list_instance_vnics',
       'manage_public_ips',
       'bind_public_ip'
     ]
@@ -1033,15 +1034,23 @@ export default class AzureProvider extends BaseComputeProvider {
     return this.networkClient.publicIPAddresses.get(resourceGroup, resourceName)
   }
 
-  async _collectVmNetworkDetails(vm) {
-    const publicIps = []
-    const privateIps = []
-    const ipv6Addresses = []
+  async listInstanceVnics(instanceId) {
+    await this._ensureInitialized()
+    const parsed = this._validateResourceId(instanceId, 'Microsoft.Compute', 'virtualMachines')
+    const vm = await this.computeClient.virtualMachines.get(parsed.resourceGroup, parsed.resourceName)
+    return this._listVmVnics(vm, true)
+  }
 
-    for (const nicRef of vm.networkProfile?.networkInterfaces || []) {
+  async _listVmVnics(vm, strict = false) {
+    const vnics = []
+    const refs = vm.networkProfile?.networkInterfaces || []
+    for (const nicRef of refs) {
       if (!nicRef.id) continue
+      if (strict) this._validateResourceId(nicRef.id, 'Microsoft.Network', 'networkInterfaces')
       const nic = await this._getNicById(nicRef.id)
-
+      const publicIps = []
+      const privateIps = []
+      const ipv6Addresses = []
       for (const config of nic.ipConfigurations || []) {
         if (config.privateIPAddress) {
           if (String(config.privateIPAddressVersion || 'IPv4').toUpperCase() === 'IPV6') ipv6Addresses.push(config.privateIPAddress)
@@ -1050,18 +1059,32 @@ export default class AzureProvider extends BaseComputeProvider {
 
         if (config.publicIPAddress?.id) {
           try {
+            if (strict) this._validateResourceId(config.publicIPAddress.id, 'Microsoft.Network', 'publicIPAddresses')
             const publicIp = await this._getPublicIpById(config.publicIPAddress.id)
             if (publicIp.ipAddress) {
               if (String(publicIp.publicIPAddressVersion || 'IPv4').toUpperCase() === 'IPV6') ipv6Addresses.push(publicIp.ipAddress)
               else publicIps.push(publicIp.ipAddress)
             }
-          } catch (_) {
+          } catch (error) {
+            if (strict) throw error
           }
         }
       }
+      vnics.push({
+        instanceId: vm.id, vnicId: nicRef.id, subnetId: nic.ipConfigurations?.[0]?.subnet?.id,
+        isPrimary: refs.length === 1 || Boolean(nicRef.primary), publicIps, privateIps, ipv6Addresses
+      })
     }
+    return vnics
+  }
 
-    return { publicIps, privateIps, ipv6Addresses }
+  async _collectVmNetworkDetails(vm) {
+    const vnics = await this._listVmVnics(vm)
+    return {
+      publicIps: vnics.flatMap(item => item.publicIps),
+      privateIps: vnics.flatMap(item => item.privateIps),
+      ipv6Addresses: vnics.flatMap(item => item.ipv6Addresses)
+    }
   }
 
   _sumAzureMetricTotals(metric = {}) {
@@ -1591,7 +1614,7 @@ export default class AzureProvider extends BaseComputeProvider {
 
   async allowAllInboundTraffic(instanceId) {
     await this._ensureInitialized()
-    const parsed = parseAzureResourceId(instanceId)
+    const parsed = this._validateResourceId(instanceId, 'Microsoft.Compute', 'virtualMachines')
     const vm = await this.computeClient.virtualMachines.get(parsed.resourceGroup, parsed.resourceName)
     const primaryNicRef = vm.networkProfile?.networkInterfaces?.find((item) => item.primary) || vm.networkProfile?.networkInterfaces?.[0]
 
@@ -1599,8 +1622,11 @@ export default class AzureProvider extends BaseComputeProvider {
       throw new Error('Azure 实例未绑定网卡，无法配置防火墙')
     }
 
+    const nicParsed = this._validateResourceId(primaryNicRef.id, 'Microsoft.Network', 'networkInterfaces')
     const nic = await this._getNicById(primaryNicRef.id)
-    const nicParsed = parseAzureResourceId(nic.id)
+    if (nic.id?.toLowerCase() !== primaryNicRef.id.toLowerCase() || nic.virtualMachine?.id?.toLowerCase() !== instanceId.toLowerCase()) {
+      throw new Error('无法确认实例网卡归属，请刷新后重试')
+    }
     let nsgRef = nic.networkSecurityGroup
 
     if (!nsgRef?.id) {
@@ -1614,7 +1640,7 @@ export default class AzureProvider extends BaseComputeProvider {
       nsgRef = { id: nsg.id }
     }
 
-    const nsgParsed = parseAzureResourceId(nsgRef.id)
+    const nsgParsed = this._validateResourceId(nsgRef.id, 'Microsoft.Network', 'networkSecurityGroups')
     const nsg = await this.networkClient.networkSecurityGroups.get(nsgParsed.resourceGroup, nsgParsed.resourceName)
     const existingRules = Array.isArray(nsg.securityRules) ? nsg.securityRules : []
     const ruleName = 'cloud-manager-allow-all-inbound'

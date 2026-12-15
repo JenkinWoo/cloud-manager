@@ -1,4 +1,5 @@
 import { createHash, createPublicKey } from 'crypto'
+import ipaddr from 'ipaddr.js'
 import { validateOracleInstancePassword } from '../../utils/oraclePassword.mjs'
 import BaseComputeProvider from './BaseComputeProvider.mjs'
 import { billingNumber, billingTotals, groupBillingRows, withBillingNetworkRetry } from '../../utils/billing.mjs'
@@ -119,10 +120,42 @@ function errorMessage(error) {
   return error?.serviceCode || error?.code || error?.message || 'OCI 订阅接口不可用'
 }
 
+function ipv6Prefixes(resource) {
+  return resource.ipv6CidrBlocks?.length ? resource.ipv6CidrBlocks : [resource.ipv6CidrBlock].filter(Boolean)
+}
+
+function availableSubnetPrefix(prefix, subnets) {
+  // Oracle assigns a /56 to the VCN and a /64 to each subnet.
+  const [base] = ipaddr.IPv6.parseCIDR(prefix)
+  const used = new Set(subnets.flatMap(ipv6Prefixes).map(cidr => ipaddr.IPv6.parseCIDR(cidr)[0].toString()))
+  for (let index = 0; index < 256; index++) {
+    const parts = base.parts.slice()
+    parts[3] = (parts[3] & 0xff00) | index
+    const address = new ipaddr.IPv6(parts).toString()
+    if (!used.has(address)) return address + '/64'
+  }
+  throw new Error('当前 VCN 没有可用的 IPv6 /64 子网前缀')
+}
+
+async function listPages(fetchPage) {
+  const items = []
+  const seen = new Set()
+  let page
+  do {
+    const response = await fetchPage(page)
+    items.push(...response.items)
+    page = response.opcNextPage
+    if (page && seen.has(page)) throw new Error('OCI 分页重复，请稍后重试')
+    seen.add(page)
+  } while (page)
+  return items
+}
+
 export default class OracleProvider extends BaseComputeProvider {
   static providerName = 'oracle'
   static capabilities = [
     'rename_instance',
+    'list_instance_vnics',
     'switch_ip',
     'switch_ipv6',
     'ipv6',
@@ -583,27 +616,39 @@ export default class OracleProvider extends BaseComputeProvider {
     return this._availabilityDomains
   }
 
-  async _getInstancePublicIps(instanceId) {
+  async listInstanceVnics(instanceId) {
     await this._ensureInitialized()
-    const vnics = await this.computeClient.listVnicAttachments({ compartmentId: this.compartmentId, instanceId })
-    const publicIps = []
-    const privateIps = []
-    const ipv6s = []
+    const attachments = await listPages(page => this.computeClient.listVnicAttachments({
+      compartmentId: this.compartmentId, instanceId, page
+    }))
+    const attached = attachments.filter(item => item.lifecycleState === 'ATTACHED' && item.instanceId === instanceId)
+    return Promise.all(attached.map(async item => {
+      if (!item.vnicId) throw new Error('已挂载网卡缺少 VNIC ID')
+      const { vnic } = await this.networkClient.getVnic({ vnicId: item.vnicId })
+      if (vnic.id !== item.vnicId || (item.subnetId && vnic.subnetId && item.subnetId !== vnic.subnetId)) {
+        throw new Error('网卡与挂载信息不匹配，请重新查询')
+      }
+      return {
+        instanceId, vnicId: vnic.id, subnetId: vnic.subnetId || item.subnetId, isPrimary: Boolean(vnic.isPrimary),
+        publicIps: [vnic.publicIp].filter(Boolean), privateIps: [vnic.privateIp].filter(Boolean),
+        ipv6Addresses: vnic.ipv6Addresses || []
+      }
+    }))
+  }
 
-    for (const vnic of vnics.items) {
-      const vnicDetails = await this.networkClient.getVnic({ vnicId: vnic.vnicId })
-      if (vnicDetails.vnic.publicIp) publicIps.push(vnicDetails.vnic.publicIp)
-      if (vnicDetails.vnic.privateIp) privateIps.push(vnicDetails.vnic.privateIp)
-      if (vnicDetails.vnic.ipv6Addresses?.length) ipv6s.push(...vnicDetails.vnic.ipv6Addresses)
+  async _getInstancePublicIps(instanceId) {
+    const vnics = await this.listInstanceVnics(instanceId)
+    return {
+      publicIps: vnics.flatMap(item => item.publicIps),
+      privateIps: vnics.flatMap(item => item.privateIps),
+      ipv6s: vnics.flatMap(item => item.ipv6Addresses)
     }
-
-    return { publicIps, privateIps, ipv6s }
   }
 
   async listInstances() {
     await this._ensureInitialized()
-    const res = await this.computeClient.listInstances({ compartmentId: this.compartmentId })
-    const active = res.items.filter((item) => !['TERMINATED', 'TERMINATING'].includes(item.lifecycleState))
+    const instances = await listPages(page => this.computeClient.listInstances({ compartmentId: this.compartmentId, page }))
+    const active = instances.filter((item) => !['TERMINATED', 'TERMINATING'].includes(item.lifecycleState))
 
     return Promise.all(active.map(async (ins) => {
       let ips = { publicIps: [], privateIps: [], ipv6s: [] }
@@ -917,50 +962,78 @@ export default class OracleProvider extends BaseComputeProvider {
     }
   }
 
-  async _getPrimaryVnicAttachment(instanceId) {
-    const vnics = await this.computeClient.listVnicAttachments({ compartmentId: this.compartmentId, instanceId })
-    if (!vnics.items.length) throw new Error('找不到 VNIC')
-    return vnics.items.find((item) => item.lifecycleState === 'ATTACHED') || vnics.items[0]
+  async _resolveVnic(instanceId, { vnicId, expectedPublicIpv4, requireUnique } = {}) {
+    const vnics = await this.listInstanceVnics(instanceId)
+    const matches = vnics.filter(item => (!vnicId || item.vnicId === vnicId) &&
+      (!expectedPublicIpv4 || item.publicIps.includes(expectedPublicIpv4)))
+    if (!matches.length) throw new Error('找不到符合实例、网卡和公网 IPv4 条件的已挂载 VNIC')
+    if (matches.length === 1) return matches[0]
+    // Existing web actions without selectors target the primary interface.
+    if (!requireUnique && !vnicId && !expectedPublicIpv4) {
+      const primary = matches.filter(item => item.isPrimary)
+      if (primary.length === 1) return primary[0]
+    }
+    throw new Error('匹配到多个 VNIC，请指定唯一的 vnicId 或 expectedPublicIpv4')
   }
 
-  async _ensureVnicIpv6Ready(vnicAttachment) {
-    const { subnetId, vnicId } = vnicAttachment
+  async _ensureVnicIpv6Ready(vnic, { allowNetworkSetup = true } = {}) {
+    const { subnetId, instanceId, vnicId } = vnic
+    if (!subnetId) throw new Error('目标网卡未绑定子网')
     const subnetRes = await this.networkClient.getSubnet({ subnetId })
+    if (ipv6Prefixes(subnetRes.subnet).length) return vnic
+    if (!allowNetworkSetup) throw new Error('子网尚未启用 IPv6，允许修改共享 VCN 和子网时可传入 allowNetworkSetup: true')
     const vcnId = subnetRes.subnet.vcnId
 
-    const vcnRes = await this.networkClient.getVcn({ vcnId })
-    if (!vcnRes.vcn.ipv6CidrBlock) {
-      await this.networkClient.addIpv6VcnCidr({ vcnId, addVcnIpv6CidrDetails: { isOracleGuaAllocationEnabled: true } })
-      await new Promise((resolve) => setTimeout(resolve, 3000))
+    let vcnRes = await this.networkClient.getVcn({ vcnId })
+    if (!ipv6Prefixes(vcnRes.vcn).length) {
+      await this.networkClient.addIpv6VcnCidr({ vcnId, ifMatch: vcnRes.etag, addVcnIpv6CidrDetails: { isOracleGuaAllocationEnabled: true } })
+      for (let i = 0; i < 10; i++) {
+        vcnRes = await this.networkClient.getVcn({ vcnId })
+        if (ipv6Prefixes(vcnRes.vcn).length && vcnRes.vcn.lifecycleState !== 'UPDATING') break
+        await new Promise(resolve => setTimeout(resolve, 1500))
+      }
     }
-
-    const updatedVcn = await this.networkClient.getVcn({ vcnId })
-    if (!subnetRes.subnet.ipv6CidrBlock) {
-      await this.networkClient.updateSubnet({
-        subnetId,
-        updateSubnetDetails: { ipv6CidrBlock: updatedVcn.vcn.ipv6CidrBlock?.replace('/56', '/64') }
-      })
-      await new Promise((resolve) => setTimeout(resolve, 2000))
+    const prefix = ipv6Prefixes(vcnRes.vcn).find(cidr => cidr.endsWith('/56'))
+    if (!prefix || vcnRes.vcn.lifecycleState === 'UPDATING') throw new Error('VCN 的 IPv6 /56 前缀尚未就绪，请检查网络后重试')
+    const subnets = await listPages(page => this.networkClient.listSubnets({
+      compartmentId: subnetRes.subnet.compartmentId || this.compartmentId, vcnId, page
+    }))
+    await this.networkClient.updateSubnet({
+      subnetId, ifMatch: subnetRes.etag, updateSubnetDetails: { ipv6CidrBlock: availableSubnetPrefix(prefix, subnets) }
+    })
+    for (let i = 0; i < 10; i++) {
+      const { subnet } = await this.networkClient.getSubnet({ subnetId })
+      if (ipv6Prefixes(subnet).length && subnet.lifecycleState !== 'UPDATING') {
+        // Enabling a shared network may take several seconds. Recheck the
+        // original attachment and address before making a VNIC change.
+        const current = await this._resolveVnic(instanceId, { vnicId })
+        if (current.subnetId !== subnetId || current.publicIps[0] !== vnic.publicIps[0]) {
+          throw new Error('启用 IPv6 期间网卡子网或公网 IPv4 已变化，请重新查询')
+        }
+        return current
+      }
+      await new Promise(resolve => setTimeout(resolve, 1500))
     }
-
-    return { subnetId, vnicId }
+    throw new Error('子网 IPv6 前缀尚未就绪，请检查网络后重试')
   }
 
-  async _switchIpv4(vnicId) {
+  async _switchIpv4({ vnicId, publicIps }) {
     const vnicDetails = await this.networkClient.getVnic({ vnicId })
-
     const oldIp = vnicDetails.vnic.publicIp
+    if ((oldIp || null) !== (publicIps[0] || null)) throw new Error('公网 IPv4 已变化，请重新核对网卡')
+    const privateIps = await listPages(page => this.networkClient.listPrivateIps({ vnicId, page }))
+    const privateIpId = privateIps.find(item => item.isPrimary && item.vnicId === vnicId)?.id
+    if (!privateIpId) throw new Error('找不到目标网卡的主私网 IP')
 
     if (oldIp) {
       const pubRes = await this.networkClient.getPublicIpByIpAddress({
         getPublicIpByIpAddressDetails: { ipAddress: oldIp }
       })
-      await this.networkClient.deletePublicIp({ publicIpId: pubRes.publicIp.id })
+      if (pubRes.publicIp.privateIpId !== privateIpId && pubRes.publicIp.assignedEntityId !== privateIpId) {
+        throw new Error('公网 IPv4 与目标网卡主私网 IP 不匹配')
+      }
+      await this.networkClient.deletePublicIp({ publicIpId: pubRes.publicIp.id, ifMatch: pubRes.etag })
     }
-
-    const privateIpRes = await this.networkClient.listPrivateIps({ vnicId })
-    const privateIpId = privateIpRes.items[0]?.id
-    if (!privateIpId) throw new Error('找不到私网 IP')
 
     const newIpRes = await this.networkClient.createPublicIp({
       createPublicIpDetails: {
@@ -978,32 +1051,14 @@ export default class OracleProvider extends BaseComputeProvider {
   }
 
   async _switchIpv6(vnicAttachment) {
-    await this._ensureVnicIpv6Ready(vnicAttachment)
-
-    const existingRes = await this.networkClient.listIpv6s({ vnicId: vnicAttachment.vnicId })
-    const existingIpv6s = (existingRes.items || []).filter((item) => item.lifecycleState !== 'TERMINATED')
-
-    const createIpv6 = () => this.networkClient.createIpv6({
+    const addresses = await listPages(page => this.networkClient.listIpv6s({ vnicId: vnicAttachment.vnicId, page }))
+    const existingIpv6s = addresses.filter(item => item.lifecycleState !== 'TERMINATED')
+    // Never discard working addresses to retry a failed allocation.
+    const { ipv6: newIpv6 } = await this.networkClient.createIpv6({
       createIpv6Details: { vnicId: vnicAttachment.vnicId }
     })
-
-    let newIpv6Res = null
-    let cleanupIpv6s = existingIpv6s
-    try {
-      newIpv6Res = await createIpv6()
-    } catch (err) {
-      if (!existingIpv6s.length) throw err
-
-      for (const item of existingIpv6s) {
-        await this.networkClient.deleteIpv6({ ipv6Id: item.id })
-      }
-      cleanupIpv6s = []
-      await new Promise((resolve) => setTimeout(resolve, 2000))
-      newIpv6Res = await createIpv6()
-    }
-
-    const newIpv6 = newIpv6Res.ipv6
-    for (const item of cleanupIpv6s) {
+    if (!newIpv6?.id || !newIpv6.ipAddress) throw new Error('未确认新 IPv6 地址，保留原有地址')
+    for (const item of existingIpv6s) {
       if (item.id !== newIpv6.id) {
         await this.networkClient.deleteIpv6({ ipv6Id: item.id })
       }
@@ -1019,11 +1074,12 @@ export default class OracleProvider extends BaseComputeProvider {
   async switchPublicIp(instanceId, options = {}) {
     await this._ensureInitialized()
     const { switchIpv4, switchIpv6 } = this._resolveSwitchIpTypes(options)
-    const vnicAttachment = await this._getPrimaryVnicAttachment(instanceId)
-    const result = { switchedTypes: [] }
+    const vnicAttachment = await this._resolveVnic(instanceId, options)
+    const result = { switchedTypes: [], vnicId: vnicAttachment.vnicId }
+    if (switchIpv6) await this._ensureVnicIpv6Ready(vnicAttachment, options)
 
     if (switchIpv4) {
-      Object.assign(result, await this._switchIpv4(vnicAttachment.vnicId))
+      Object.assign(result, await this._switchIpv4(vnicAttachment))
       result.switchedTypes.push('ipv4')
     }
 
@@ -1039,13 +1095,18 @@ export default class OracleProvider extends BaseComputeProvider {
     }
   }
 
-  async addIpv6(instanceId) {
-    await this._ensureInitialized()
-    const vnicAttachment = await this._getPrimaryVnicAttachment(instanceId)
-    const { vnicId } = await this._ensureVnicIpv6Ready(vnicAttachment)
-
-    const ipv6Res = await this.networkClient.createIpv6({ createIpv6Details: { vnicId } })
-    return { ipAddress: ipv6Res.ipv6.ipAddress }
+  async addIpv6(instanceId, options = {}) {
+    let vnic = await this._resolveVnic(instanceId, options)
+    if (options.allowAdditional !== false || !vnic.ipv6Addresses.length) {
+      vnic = await this._ensureVnicIpv6Ready(vnic, options)
+    }
+    const { vnicId, ipv6Addresses } = vnic
+    if (options.allowAdditional === false && ipv6Addresses.length) {
+      return { vnicId, ipAddress: ipv6Addresses[0], created: false }
+    }
+    const { ipv6 } = await this.networkClient.createIpv6({ createIpv6Details: { vnicId } })
+    if (!ipv6?.ipAddress) throw new Error('未确认新 IPv6 地址，请重新查询目标网卡')
+    return { vnicId, ipAddress: ipv6.ipAddress, created: true }
   }
 
   async modifyInstanceConfig(instanceId, config) {
@@ -1060,8 +1121,8 @@ export default class OracleProvider extends BaseComputeProvider {
 
   async listBootVolumes() {
     await this._ensureInitialized()
-    const res = await this.blockClient.listBootVolumes({ compartmentId: this.compartmentId })
-    return res.items.map((item) => ({
+    const volumes = await listPages(page => this.blockClient.listBootVolumes({ compartmentId: this.compartmentId, page }))
+    return volumes.map((item) => ({
       id: item.id,
       displayName: item.displayName,
       sizeInGBs: item.sizeInGBs,
@@ -1122,11 +1183,10 @@ export default class OracleProvider extends BaseComputeProvider {
     }
   }
 
-  async allowAllInboundTraffic(instanceId) {
-    await this._ensureInitialized()
-    const vnics = await this.computeClient.listVnicAttachments({ compartmentId: this.compartmentId, instanceId })
-    if (!vnics.items.length) throw new Error('找不到 VNIC')
-    const subnetRes = await this.networkClient.getSubnet({ subnetId: vnics.items[0].subnetId })
+  async allowAllInboundTraffic(instanceId, options = {}) {
+    const { vnicId, subnetId } = await this._resolveVnic(instanceId, options)
+    if (!subnetId) throw new Error('目标网卡未绑定子网')
+    const subnetRes = await this.networkClient.getSubnet({ subnetId })
 
     for (const slId of subnetRes.subnet.securityListIds || []) {
       const slRes = await this.networkClient.getSecurityList({ securityListId: slId })
@@ -1148,7 +1208,7 @@ export default class OracleProvider extends BaseComputeProvider {
       })
     }
 
-    return { success: true }
+    return { success: true, vnicId }
   }
 
   async createNetwork() {

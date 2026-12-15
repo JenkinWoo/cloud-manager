@@ -1,7 +1,7 @@
 <template>
   <section class="card mcp-settings" aria-labelledby="mcp-title">
     <h3 id="mcp-title">远程 MCP · AI 接入</h3>
-    <p class="hint">让支持 MCP 的 AI 查询账户、实例、账单、任务和 DNS。默认只读，可另建允许操作资源的令牌。</p>
+    <p class="hint">让支持 MCP 的 AI 查询账户、实例、网卡、公网 IP、引导卷、流量、账单、任务和 DNS。默认只读。</p>
     <p v-if="loading" role="status">正在加载 MCP 配置…</p>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
     <button v-if="!loaded && !loading" class="btn" @click="load">重新加载</button>
@@ -23,7 +23,7 @@
       </form>
 
       <h4>访问令牌</h4>
-      <p class="hint">令牌适用于所有已启用的账户。允许操作的令牌可创建、启停、删除实例及修改 DNS，操作可能产生费用。</p>
+      <p class="hint">令牌适用于所有已启用的账户。允许操作的令牌可管理实例、IPv6、公网 IP 和 DNS，也能删除引导卷、创建网络或放通防火墙。已有操作令牌同样生效，可能产生费用、丢失数据或影响共享网络。</p>
       <form class="token-form" @submit.prevent="create">
         <div class="form-group"><label for="mcp-name">用途名称</label><input id="mcp-name" v-model.trim="name" class="form-control" required maxlength="80" placeholder="例如：我的 AI 助手" :disabled="!!busy" /></div>
         <div class="form-group"><label for="mcp-mode">权限</label><select id="mcp-mode" v-model="mode" class="form-control" :disabled="!!busy"><option value="read">只读（默认）</option><option value="write">允许操作资源</option></select></div>

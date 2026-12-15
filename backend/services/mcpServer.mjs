@@ -8,9 +8,10 @@ import { findMcpToken } from '../utils/mcpAuth.mjs'
 import { appendOperationLog } from '../utils/operationLog.mjs'
 import { getPeriod, readAccountBilling } from '../routes/billing.mjs'
 import { createCloudInstance } from './createCloudInstance.mjs'
+import { registerCloudTools } from './mcpCloudTools.mjs'
 
 const id = z.string().trim().min(1).max(2048)
-const scope = { accountId: id, subscriptionId: id.optional().describe('Required for Azure instance operations; obtain from azure_subscriptions.') }
+const scope = { accountId: id, subscriptionId: id.optional().describe('Required for Azure resource operations. Obtain from azure_subscriptions.') }
 const instance = { ...scope, instanceId: id }
 const sensitiveKey = /password|secret|token|credential|private.?key|access.?key|api.?key|authorization|user.?data|custom.?data/i
 
@@ -32,6 +33,7 @@ function sanitizer(args) {
   const sorted = [...new Set(secrets)].sort((a, b) => b.length - a.length)
   function clean(value) {
     if (typeof value === 'string') return sorted.reduce((text, secret) => text.split(secret).join('[REDACTED]'), value)
+    if (value instanceof Date) return value.toJSON()
     if (Array.isArray(value)) return value.map(clean)
     if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value)
       .filter(([key]) => key !== 'raw' && !sensitiveKey.test(key)).map(([key, item]) => [key, clean(item)]))
@@ -54,9 +56,11 @@ function compute(args, azureOnly = false) {
   if (account.computeProvider === 'azure') {
     if (!args.subscriptionId) throw new Error('Azure 操作需要 subscriptionId，请先查询 azure_subscriptions')
     provider.useSubscription(args.subscriptionId)
-    // Prevent an instance resource ID from silently selecting another subscription.
-    if (args.instanceId && !args.instanceId.toLowerCase().startsWith(`/subscriptions/${args.subscriptionId.toLowerCase()}/`)) {
-      throw new Error('实例 ID 与所选订阅不匹配')
+    // Prevent a resource ID from silently selecting another subscription.
+    for (const resourceId of [args.instanceId, args.publicIpId]) {
+      if (resourceId && !resourceId.toLowerCase().startsWith(`/subscriptions/${args.subscriptionId.toLowerCase()}/`)) {
+        throw new Error('资源 ID 与所选订阅不匹配')
+      }
     }
   }
   return provider
@@ -70,7 +74,7 @@ function visibleTask(task) {
 }
 
 export function createMcpServer(req, token) {
-  const server = new McpServer({ name: 'cloud-manager', version: '1.0.0' })
+  const server = new McpServer({ name: 'cloud-manager', version: '1.1.0' })
   function register(name, description, shape, write, handler, destructive = false) {
     if (write && token.mode !== 'write') return
     server.registerTool(name, { description, inputSchema: z.object(shape).strict(), annotations: {
@@ -92,8 +96,11 @@ export function createMcpServer(req, token) {
       }
       try {
         await appendOperationLog({ operator: `MCP: ${token.name}`, method: 'POST', path: '/mcp', action: name,
-          resource: 'MCP', target: clean(args.instanceId || args.taskId || args.accountId || args.dnsAccountId || ''),
-          metadata: { mcpTokenId: token.id, permission: token.mode }, result: error ? 'failed' : 'success',
+          resource: 'MCP', target: clean(args.instanceId || args.volumeId || args.publicIpId || args.taskId || args.accountId || args.dnsAccountId || ''),
+          metadata: { mcpTokenId: token.id, permission: token.mode, ...clean({
+            accountId: args.accountId, subscriptionId: args.subscriptionId, vnicId: result?.vnicId || args.vnicId,
+            publicIpId: args.publicIpId, ipTypes: args.ipTypes
+          }) }, result: error ? 'failed' : 'success',
           statusCode: error ? 400 : 200, durationMs: Date.now() - started, ip: req.ip || '', error })
       } catch { console.error('Failed to persist MCP operation log') }
       return { content: [{ type: 'text', text: JSON.stringify(result ?? { success: true }) }], ...(error ? { isError: true } : {}) }
@@ -122,6 +129,8 @@ export function createMcpServer(req, token) {
   register('get_task', 'Read creation task progress; never returns creation passwords.', { taskId: id }, false, args => visibleTask(getTask(args.taskId)))
   register('list_dns_records', 'List DNS records.', { dnsAccountId: id, name: id.optional(), type: id.optional() }, false,
     ({ dnsAccountId, ...query }) => getDnsProvider(accountById(dnsAccountId, true)).listRecords(query))
+
+  registerCloudTools(register, { id, scope, instance, accountById, compute })
 
   register('create_instance', 'Queue instance creation using existing validations. Azure defaults to checked free VM/disk options and private networking; public IPv4 is chargeable. Oracle/AWS use existing provider defaults and may incur charges. Poll get_task; do not retry blindly after a timeout.', {
     ...scope, delay: z.number().int().min(1).max(3600).default(60),
